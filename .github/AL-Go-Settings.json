@@ -4,7 +4,7 @@
   "templateUrl": "https://github.com/microsoft/AL-Go-AppSource@main",
   "templateSha": "1a5d4484543edae6b26034dd9f1deacdc2708473",
   "CodeReviewAgent": {
-    "enabled": true,
+    "enabled": false,
     "branches": [
       "master"
     ],

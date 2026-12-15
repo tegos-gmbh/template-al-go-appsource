@@ -19,3 +19,7 @@ rad.json
 .snapshots/
 cache_*
 ~$*
+
+# Claude Code (lokal)
+CLAUDE.local.md
+.claude/settings.local.json

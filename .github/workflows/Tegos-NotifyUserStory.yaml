@@ -3,7 +3,8 @@ run-name: 'Notify user stories after ${{ github.event.workflow_run.display_title
 
 on:
   workflow_run:
-    workflows: [ 'Create release' ]
+    # AL-Go's workflow is named ' Create release' (with a leading space). Match both spellings.
+    workflows: [ ' Create release', 'Create release' ]
     types: [ completed ]
 
 permissions:
@@ -61,57 +62,98 @@ jobs:
               core.warning('GitHub Pages is not enabled. Linking to the release notes instead of the generated changelog.');
             }
 
-            const pullRequests = await github.paginate(
-              github.rest.repos.listPullRequestsAssociatedWithCommit,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                commit_sha: commitish,
-                per_page: 100,
-              }
-            );
-            const mergedPullRequests = pullRequests
-              .filter(pullRequest => pullRequest.merged_at)
-              .sort((left, right) => {
-                const leftMatches = left.merge_commit_sha === commitish ? 1 : 0;
-                const rightMatches = right.merge_commit_sha === commitish ? 1 : 0;
-                return rightMatches - leftMatches ||
-                  new Date(right.merged_at) - new Date(left.merged_at);
-              });
+            // Collect every commit shipped with this release: all commits since the previous
+            // release (same kind: a full release ignores prereleases), not just the release commit.
+            // A manual release usually points at the latest CI/CD commit (e.g. a version bump or an
+            // AL-Go update) and bundles several merged pull requests.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100,
+            });
+            const previousRelease = releases
+              .filter(candidate =>
+                candidate.id !== release.id &&
+                !candidate.draft &&
+                (release.prerelease || !candidate.prerelease) &&
+                new Date(candidate.created_at) < new Date(release.created_at))
+              .sort((left, right) => new Date(right.created_at) - new Date(left.created_at))[0];
 
-            if (mergedPullRequests.length === 0) {
-              core.notice(`No merged pull request is associated with commit '${commitish}'.`);
+            const commitShas = new Set([commitish]);
+            if (previousRelease) {
+              const perPage = 100;
+              for (let page = 1; ; page++) {
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  basehead: `${previousRelease.tag_name}...${commitish}`,
+                  per_page: perPage,
+                  page,
+                });
+                comparison.commits.forEach(commit => commitShas.add(commit.sha));
+                if (comparison.commits.length < perPage) {
+                  break;
+                }
+              }
+              core.info(`Found ${commitShas.size} commit(s) since release '${previousRelease.tag_name}'.`);
+            } else {
+              core.info('No previous release found. Only the release commit is checked.');
+            }
+
+            const mergedPullRequests = new Map();
+            for (const commitSha of commitShas) {
+              const pullRequests = await github.paginate(
+                github.rest.repos.listPullRequestsAssociatedWithCommit,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  commit_sha: commitSha,
+                  per_page: 100,
+                }
+              );
+              pullRequests
+                .filter(pullRequest => pullRequest.merged_at)
+                .forEach(pullRequest => mergedPullRequests.set(pullRequest.number, pullRequest));
+            }
+
+            if (mergedPullRequests.size === 0) {
+              core.notice(`No merged pull request is associated with release '${release.tag_name}'.`);
               return;
             }
 
-            const pullRequest = mergedPullRequests[0];
-            const result = await github.graphql(
-              `query($owner: String!, $repo: String!, $number: Int!) {
-                repository(owner: $owner, name: $repo) {
-                  pullRequest(number: $number) {
-                    closingIssuesReferences(first: 50) {
-                      nodes {
-                        number
-                        assignees(first: 20) {
-                          nodes {
-                            login
+            const issuesByNumber = new Map();
+            for (const pullRequestNumber of mergedPullRequests.keys()) {
+              const result = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 50) {
+                        nodes {
+                          number
+                          assignees(first: 20) {
+                            nodes {
+                              login
+                            }
                           }
                         }
                       }
                     }
                   }
+                }`,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  number: pullRequestNumber,
                 }
-              }`,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                number: pullRequest.number,
-              }
-            );
-            const issues = result.repository.pullRequest.closingIssuesReferences.nodes;
+              );
+              result.repository.pullRequest.closingIssuesReferences.nodes
+                .forEach(issue => issuesByNumber.set(issue.number, issue));
+            }
+            const issues = [...issuesByNumber.values()];
 
             if (issues.length === 0) {
-              core.notice(`Pull request #${pullRequest.number} has no linked user story.`);
+              const numbers = [...mergedPullRequests.keys()].map(number => `#${number}`).join(', ');
+              core.notice(`None of the pull requests in this release (${numbers}) has a linked user story.`);
               return;
             }
 
